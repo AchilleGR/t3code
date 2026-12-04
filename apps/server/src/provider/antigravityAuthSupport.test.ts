@@ -759,7 +759,7 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
     }),
   );
 
-  it.effect("rewrites the GCP block on every launch and never stores the API key", () =>
+  it.effect("keeps permission rules when switching sign-in methods", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -775,16 +775,38 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       });
       const settingsPath = path.join(profile.acpDirectory, "settings.json");
       const first = yield* fs.readFileString(settingsPath);
-      expect(decodeJson(first)).toEqual({
+      const managed = {
         auth: { type: "agent-platform" },
         gcp: { project: "proj", location: "us-central1" },
-      });
+      };
+      expect(decodeJson(first)).toEqual(managed);
       expect(first).not.toContain("vertex-secret");
 
+      const permissions = {
+        allow: ["mcp(example/search)"],
+        ask: ["mcp(example/update)"],
+        deny: ["mcp(example/remove)"],
+      };
+      yield* fs.writeFileString(settingsPath, encodeUnknownJson({ ...managed, permissions }));
       yield* prepareAntigravityProfile({ profileDirectory: temporaryDirectory });
       expect(decodeJson(yield* fs.readFileString(settingsPath))).toEqual({
         auth: { type: "oauth-personal" },
+        permissions,
       });
+    }),
+  );
+
+  it.effect("leaves an unreadable permission policy intact on launch", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profileDirectory = yield* fs.makeTempDirectoryScoped();
+      const profile = yield* prepareAntigravityProfile({ profileDirectory });
+      const settingsPath = path.join(profile.acpDirectory, "settings.json");
+      yield* fs.writeFileString(settingsPath, "{");
+      const result = yield* prepareAntigravityProfile({ profileDirectory }).pipe(Effect.result);
+      expect(Result.isFailure(result)).toBe(true);
+      expect(yield* fs.readFileString(settingsPath)).toBe("{");
     }),
   );
 

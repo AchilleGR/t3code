@@ -2,6 +2,7 @@
 import * as NodeFSP from "node:fs/promises";
 
 import type { AntigravityAuthMethod, ProviderInstanceId } from "@t3tools/contracts";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
 import * as Digest from "effect/crypto/Digest";
@@ -39,7 +40,12 @@ const maxStdoutLineBytes = 16 * 1024 * 1024;
 const authPrefixBytes = new TextEncoder().encode(ANTIGRAVITY_AUTH_STDOUT_PREFIX);
 const decodeUrl = Schema.decodeUnknownEffect(Schema.URLFromString);
 const decodeBrowserHelperUrl = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.String));
+const PermissionSettings = Schema.Struct({ permissions: Schema.optional(Schema.JsonObject) });
+const decodePermissionSettings = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(PermissionSettings),
+);
 const ProfileSettingsFile = Schema.Struct({
+  ...PermissionSettings.fields,
   auth: Schema.Struct({ type: Schema.String }),
   gcp: Schema.optional(
     Schema.Struct({
@@ -142,12 +148,16 @@ export function antigravityAuthConfigIssue(auth: AntigravityAuthConfig): string 
  * `auth.type` names the selected method so a native logout clears only that method's credentials
  * instead of every stored token. Never holds a credential.
  */
-function antigravityProfileSettings(auth: AntigravityAuthConfig): string {
+function antigravityProfileSettings(
+  auth: AntigravityAuthConfig,
+  saved: typeof PermissionSettings.Type,
+): string {
   const gcp = {
     ...(auth.gcpProject ? { project: auth.gcpProject } : {}),
     ...(auth.gcpLocation ? { location: auth.gcpLocation } : {}),
   };
   return `${encodeProfileSettings({
+    ...saved,
     auth: { type: auth.authMethod },
     ...(Object.keys(gcp).length > 0 ? { gcp } : {}),
   })}\n`;
@@ -558,13 +568,25 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
         );
     }
   }
-  yield* fs
-    .writeFileString(path.join(acpDirectory, "settings.json"), antigravityProfileSettings(auth))
-    .pipe(
+  const settingsPath = path.join(acpDirectory, "settings.json");
+  const previous = yield* fs.readFileString(settingsPath).pipe(
+    Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
+    Effect.mapError(() => authSupportError("The Antigravity profile settings could not be read.")),
+  );
+  const saved =
+    previous === undefined
+      ? {}
+      : yield* decodePermissionSettings(previous).pipe(
+          Effect.mapError(() => authSupportError("The Antigravity profile settings are invalid.")),
+        );
+  const contents = antigravityProfileSettings(auth, saved);
+  if (contents !== previous) {
+    yield* writeFileStringAtomically({ filePath: settingsPath, contents }).pipe(
       Effect.mapError(() =>
         authSupportError("The Antigravity profile settings could not be written."),
       ),
     );
+  }
   yield* linkAntigravityUserConfig({ profileDirectory: geminiHome, userHome, platform });
   if (platform === "win32") {
     yield* copyAntigravityUserConfigFiles({ profileDirectory: geminiHome, userHome });
